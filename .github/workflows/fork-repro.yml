@@ -1,17 +1,27 @@
 name: fork vhost repro (not for upstream)
 on:
   push:
-    branches: [scratch/vhost-repro]
+    branches: [scratch/vhost-verify]
 permissions:
   contents: read
 jobs:
   build:
     uses: ./.github/workflows/build.yml
     with:
-      ref: main
+      ref: fix/qemu-vhost
   repro:
     needs: [build]
     uses: ./.github/workflows/repro_vm.yml
     with:
-      ref: main
+      ref: fix/qemu-vhost
+      runners: '["ubuntu-24.04"]'
+  unit_test:
+    uses: ./.github/workflows/unit_test.yml
+    with:
+      ref: fix/qemu-vhost
+  vm_test:
+    needs: [build, unit_test]
+    uses: ./.github/workflows/vm_test.yml
+    with:
+      ref: fix/qemu-vhost
       runners: '["ubuntu-24.04"]'
