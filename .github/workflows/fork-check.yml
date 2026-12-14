@@ -1,24 +1,10 @@
 name: fork check (not for upstream)
 on:
   push:
-    branches: [scratch/ci-1166]
+    branches: [scratch/bench-1166]
 permissions:
   contents: read
 jobs:
-  build:
-    uses: ./.github/workflows/build.yml
-    with:
-      ref: perf/block-volumes-mountinfo
-  unit_test:
-    uses: ./.github/workflows/unit_test.yml
-    with:
-      ref: perf/block-volumes-mountinfo
-  vm_test:
-    needs: [build, unit_test]
-    uses: ./.github/workflows/vm_test.yml
-    with:
-      ref: perf/block-volumes-mountinfo
-      runners: '["ubuntu-24.04"]'
   evidence:
     runs-on: ubuntu-24.04
     steps:
@@ -49,8 +35,8 @@ jobs:
           git show origin/main:pkg/unikontainers/block.go > pkg/unikontainers/block.go
           go test ./pkg/unikontainers -run '^$' -bench GetBlockVolumes -benchmem -count=6 | tee old.txt
           cp /tmp/block.go.new pkg/unikontainers/block.go
-          go install golang.org/x/perf/cmd/benchstat@latest
-          ~/go/bin/benchstat old.txt new.txt
+          GOMODCACHE=$RUNNER_TEMP/mod GOPATH=$RUNNER_TEMP/gp go install golang.org/x/perf/cmd/benchstat@latest
+          $RUNNER_TEMP/gp/bin/benchstat old.txt new.txt
       - name: Benchmark main vs fix (500 extra mounts)
         run: |
           go test -c -o new.test ./pkg/unikontainers
@@ -65,4 +51,4 @@ jobs:
           ./new.test -test.run '^$' -test.bench GetBlockVolumes -test.benchmem -test.count=6 > new500.txt
           SH
           sudo unshare -m --propagation private bash bench.sh
-          ~/go/bin/benchstat old500.txt new500.txt || (go install golang.org/x/perf/cmd/benchstat@latest && ~/go/bin/benchstat old500.txt new500.txt)
+          $RUNNER_TEMP/gp/bin/benchstat old500.txt new500.txt
