@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"runtime"
 	"strconv"
+	"strings"
 
 	"github.com/urunc-dev/urunc/pkg/unikontainers/types"
 	"golang.org/x/sys/unix"
@@ -128,7 +129,17 @@ func (q *Qemu) BuildExecCmd(args types.ExecArgs, ukernel types.Unikernel) ([]str
 			netCliDev := fmt.Sprintf("%s,netdev=net0,host_mtu=%d,mac=%s", devType, args.Net.MTU, args.Net.MAC)
 			exArgs = append(exArgs, "-device", netCliDev)
 		} else {
+			guestNetStart := len(exArgs)
 			exArgs = append(exArgs, netcli...)
+			// The guest brings its own network arguments, so the vhost
+			// option goes to the tap netdev among them.
+			if q.vhost {
+				for i := guestNetStart; i+1 < len(exArgs); i++ {
+					if exArgs[i] == "-netdev" && strings.HasPrefix(exArgs[i+1], "tap,") {
+						exArgs[i+1] += ",vhost=on"
+					}
+				}
+			}
 		}
 	} else {
 		exArgs = append(exArgs, "-nic", "none")
