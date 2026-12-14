@@ -233,7 +233,7 @@ func TestGetMonitorDevicesTUN(t *testing.T) {
 		return p
 	}
 
-	devs, err := getMonitorDevices(false, false)
+	devs, err := getMonitorDevices(false, false, false)
 	require.NoError(t, err)
 	assert.NotContains(t, paths(devs), "/dev/net/tun")
 	assert.Contains(t, paths(devs), "/dev/null")
@@ -241,9 +241,35 @@ func TestGetMonitorDevicesTUN(t *testing.T) {
 	if _, err := os.Stat("/dev/net/tun"); err != nil {
 		t.Skip("no /dev/net/tun on this host")
 	}
-	devs, err = getMonitorDevices(false, true)
+	devs, err = getMonitorDevices(false, true, false)
 	require.NoError(t, err)
 	assert.Contains(t, paths(devs), "/dev/net/tun")
+}
+
+// The vhost option of a monitor needs /dev/vhost-net in the monitor rootfs.
+// Without the option, the monitor gets no such device.
+func TestGetMonitorDevicesVhostNet(t *testing.T) {
+	t.Parallel()
+
+	hasVhostNet := func(devs []specs.LinuxDevice) bool {
+		for _, d := range devs {
+			if d.Path == "/dev/vhost-net" {
+				return true
+			}
+		}
+		return false
+	}
+
+	devs, err := getMonitorDevices(false, false, false)
+	require.NoError(t, err)
+	assert.False(t, hasVhostNet(devs))
+
+	if _, err := os.Stat("/dev/vhost-net"); err != nil {
+		t.Skip("no /dev/vhost-net on this host")
+	}
+	devs, err = getMonitorDevices(false, false, true)
+	require.NoError(t, err)
+	assert.True(t, hasVhostNet(devs))
 }
 
 // The host libraries reach the monitor rootfs only as listed in the

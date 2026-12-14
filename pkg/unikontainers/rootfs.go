@@ -418,8 +418,9 @@ func changeRoot(rootfsDir string, pivot bool) error {
 
 // getMonitorDevices returns the devices which are needed for the execution of
 // the monitor process. needsTUN is false for a monitor that never creates a
-// tap device.
-func getMonitorDevices(needsKVM bool, needsTUN bool) ([]specs.LinuxDevice, error) {
+// tap device. needsVhostNet is true when the monitor attaches vhost-net to
+// its tap device.
+func getMonitorDevices(needsKVM bool, needsTUN bool, needsVhostNet bool) ([]specs.LinuxDevice, error) {
 	nullDev, err := deviceFromHost("/dev/null")
 	if err != nil {
 		return nil, fmt.Errorf("could not get host device /dev/null: %w", err)
@@ -448,6 +449,14 @@ func getMonitorDevices(needsKVM bool, needsTUN bool) ([]specs.LinuxDevice, error
 		} else {
 			devices = append(devices, tunDev)
 		}
+	}
+
+	if needsVhostNet {
+		vhostNetDev, err := deviceFromHost("/dev/vhost-net")
+		if err != nil {
+			return nil, fmt.Errorf("could not get host device /dev/vhost-net, needed by the vhost option of the monitor: %w", err)
+		}
+		devices = append(devices, vhostNetDev)
 	}
 
 	if needsKVM {
