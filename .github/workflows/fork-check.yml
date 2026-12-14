@@ -1,0 +1,68 @@
+name: fork check (not for upstream)
+on:
+  push:
+    branches: [scratch/ci-1166]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: perf/block-volumes-mountinfo
+  unit_test:
+    uses: ./.github/workflows/unit_test.yml
+    with:
+      ref: perf/block-volumes-mountinfo
+  vm_test:
+    needs: [build, unit_test]
+    uses: ./.github/workflows/vm_test.yml
+    with:
+      ref: perf/block-volumes-mountinfo
+      runners: '["ubuntu-24.04"]'
+  evidence:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: perf/block-volumes-mountinfo
+          fetch-depth: 0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Regression test passes with the fix
+        run: sudo -E env "PATH=$PATH" go test ./pkg/unikontainers -run 'TestGetBlockVolumesAsRoot' -count=1 -v
+      - name: Regression test fails without dropping the parsed table
+        run: |
+          sed -i '/^\t\t\tmountTable = nil$/d' pkg/unikontainers/block.go
+          git diff --stat
+          if sudo -E env "PATH=$PATH" go test ./pkg/unikontainers -run 'TestGetBlockVolumesAsRoot' -count=1 -v; then
+            echo "expected failure"; exit 1
+          fi
+          git checkout pkg/unikontainers/block.go
+      - name: Benchmark main vs fix (host mount table)
+        run: |
+          git show origin/main:pkg/unikontainers/block.go > /dev/null 2>&1 || git fetch origin main
+          wc -l /proc/self/mountinfo
+          go test ./pkg/unikontainers -run '^$' -bench GetBlockVolumes -benchmem -count=6 | tee new.txt
+          cp pkg/unikontainers/block.go /tmp/block.go.new
+          git show origin/main:pkg/unikontainers/block.go > pkg/unikontainers/block.go
+          go test ./pkg/unikontainers -run '^$' -bench GetBlockVolumes -benchmem -count=6 | tee old.txt
+          cp /tmp/block.go.new pkg/unikontainers/block.go
+          go install golang.org/x/perf/cmd/benchstat@latest
+          ~/go/bin/benchstat old.txt new.txt
+      - name: Benchmark main vs fix (500 extra mounts)
+        run: |
+          go test -c -o new.test ./pkg/unikontainers
+          git show origin/main:pkg/unikontainers/block.go > pkg/unikontainers/block.go
+          go test -c -o old.test ./pkg/unikontainers
+          cat > bench.sh <<'SH'
+          set -e
+          mkdir -p /tmp/mnts
+          for i in $(seq 1 500); do mkdir -p /tmp/mnts/$i; mount -t tmpfs t$i /tmp/mnts/$i; done
+          wc -l /proc/self/mountinfo
+          ./old.test -test.run '^$' -test.bench GetBlockVolumes -test.benchmem -test.count=6 > old500.txt
+          ./new.test -test.run '^$' -test.bench GetBlockVolumes -test.benchmem -test.count=6 > new500.txt
+          SH
+          sudo unshare -m --propagation private bash bench.sh
+          ~/go/bin/benchstat old500.txt new500.txt || (go install golang.org/x/perf/cmd/benchstat@latest && ~/go/bin/benchstat old500.txt new500.txt)
