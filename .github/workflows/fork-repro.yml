@@ -1,0 +1,17 @@
+name: fork vhost repro (not for upstream)
+on:
+  push:
+    branches: [scratch/vhost-repro]
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: main
+  repro:
+    needs: [build]
+    uses: ./.github/workflows/repro_vm.yml
+    with:
+      ref: main
+      runners: '["ubuntu-24.04"]'

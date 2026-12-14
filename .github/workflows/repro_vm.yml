@@ -1,0 +1,434 @@
+name: vhost repro VM
+on:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
+      # Optional overrides of the runners and of the versions below, e.g. from a
+      # manual dispatch. An empty value selects the default.
+      runners:
+        type: string
+        default: ''
+      runc_version:
+        type: string
+        default: ''
+      containerd_version:
+        type: string
+        default: ''
+      cni_version:
+        type: string
+        default: ''
+      nerdctl_version:
+        type: string
+        default: ''
+      crictl_version:
+        type: string
+        default: ''
+      firecracker_version:
+        type: string
+        default: ''
+      cloud_hypervisor_version:
+        type: string
+        default: ''
+      solo5_version:
+        type: string
+        default: ''
+      qemu_version:
+        type: string
+        default: ''
+      virtiofsd_version:
+        type: string
+        default: ''
+      hluk_version:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+# The default versions of the e2e environment are kept here, next to the steps
+# that install them, and the callers only pass overrides. The monitors are the
+# exception, as their defaults are in the find-monitors-release action. On
+# pull_request events, the callers' inputs come from the PR merged into main,
+# so they would not match a copy of this workflow loaded from another ref.
+# Callers forward unset inputs as empty strings, which skip an input's default,
+# hence the fallbacks.
+env:
+  RUNC_VERSION: ${{ inputs.runc_version || '1.3.0' }}
+  CONTAINERD_VERSION: ${{ inputs.containerd_version || '2.3.7' }}
+  CNI_VERSION: ${{ inputs.cni_version || '1.7.1' }}
+  NERDCTL_VERSION: ${{ inputs.nerdctl_version || '2.1.3' }}
+  CRICTL_VERSION: ${{ inputs.crictl_version || 'v1.30.0' }}
+
+jobs:
+  prepare:
+    name: VM test
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        runner: ${{ fromJSON(inputs.runners || '["ubuntu-24.04", "ubuntu-24.04-arm"]') }}
+        test: ["repro"]
+
+    steps:
+    - name: Validate inputs (prevent command injection)
+      shell: bash
+      run: |
+        # The runner determines the architecture of the binaries and tests.
+        ARCH="$(dpkg --print-architecture)"
+        if [[ "$ARCH" != "amd64" && "$ARCH" != "arm64" ]]; then
+          echo "Unsupported architecture: $ARCH"
+          exit 1
+        fi
+        echo "ARCH=${ARCH}" >> "$GITHUB_ENV"
+        for var in RUNC_VERSION CONTAINERD_VERSION CNI_VERSION \
+                   NERDCTL_VERSION CRICTL_VERSION; do
+          value="${!var}"
+          if ! [[ "$value" =~ ^v?[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Invalid format for $var: $value"
+            exit 1
+          fi
+        done
+
+
+    - name: Harden the runner (Audit all outbound calls)
+      uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+      with:
+        egress-policy: audit
+
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+        ref: ${{ inputs.ref }}
+
+    # On pull requests, the checkout above can be the base branch (see the
+    # vm_test job in ci.yml), while GitHub loaded this workflow from the merge
+    # commit (github.sha). Fetch the local actions from the latter, so that
+    # they match this workflow.
+    - name: Checkout the local actions
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.sha }}
+        path: .workflow-actions
+        sparse-checkout: .github/actions/
+        sparse-checkout-cone-mode: false
+        persist-credentials: false
+
+    - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      with:
+        go-version-file: go.mod
+        cache: false
+
+    - name: Install base dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y git wget build-essential bc make jq
+
+    - name: Install runc
+      run: |
+        SAFE_RUNC="${RUNC_VERSION}"
+        wget -q "https://github.com/opencontainers/runc/releases/download/v${SAFE_RUNC}/runc.$(dpkg --print-architecture)"
+        sudo install -m 755 runc.$(dpkg --print-architecture) /usr/local/sbin/runc
+        rm -f ./runc.$(dpkg --print-architecture)
+
+    - name: Install containerd
+      run: |
+        SAFE_CONTAINERD="${CONTAINERD_VERSION}"
+        wget -q "https://github.com/containerd/containerd/releases/download/v${SAFE_CONTAINERD}/containerd-${SAFE_CONTAINERD}-linux-$(dpkg --print-architecture).tar.gz"
+        sudo tar Cxzvf /usr/local "containerd-${SAFE_CONTAINERD}-linux-$(dpkg --print-architecture).tar.gz"
+        rm -f "containerd-${SAFE_CONTAINERD}-linux-$(dpkg --print-architecture).tar.gz"
+
+    - name: Set up containerd service
+      run: |
+        SAFE_CONTAINERD="$CONTAINERD_VERSION"
+        wget -q "https://raw.githubusercontent.com/containerd/containerd/v${SAFE_CONTAINERD}/containerd.service"
+        sudo rm -f /lib/systemd/system/containerd.service
+        sudo mv containerd.service /lib/systemd/system/containerd.service
+        sudo systemctl daemon-reload
+        sudo systemctl enable --now containerd
+
+    - name: Configure containerd
+      run: |
+        sudo mkdir -p /etc/containerd/
+        sudo mv /etc/containerd/config.toml /etc/containerd/config.toml.bak || true
+        sudo containerd config default | sudo tee /etc/containerd/config.toml
+        sudo systemctl restart containerd
+
+    - name: Setup devmapper
+      run: |
+        sudo mkdir -p /usr/local/bin/scripts
+        sudo cp script/dm_create.sh /usr/local/bin/scripts/dm_create.sh
+        sudo chmod 755 /usr/local/bin/scripts/dm_create.sh
+        sudo /usr/local/bin/scripts/dm_create.sh
+        sudo sed -i "/\[plugins\.'io\.containerd\.snapshotter\.v1\.devmapper'\]/,/^$/d" /etc/containerd/config.toml
+        sudo tee -a /etc/containerd/config.toml > /dev/null <<'EOT'
+        [plugins.'io.containerd.snapshotter.v1.devmapper']
+          pool_name = "containerd-pool"
+          root_path = "/var/lib/containerd/io.containerd.snapshotter.v1.devmapper"
+          base_image_size = "10GB"
+          fs_type = "ext2"
+        EOT
+        sudo tee -a /etc/containerd/config.toml > /dev/null <<EOT
+        [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.urunc]
+            runtime_type = "io.containerd.urunc.v2"
+            container_annotations = ["com.urunc.unikernel.*"]
+            pod_annotations = ["com.urunc.unikernel.*"]
+            snapshotter = "devmapper"
+        EOT
+        # Since containerd 2.3, CRI pulls the images of a runtime into its
+        # snapshotter, so the transfer service must be able to unpack into
+        # devmapper. Setting unpack_config replaces the default overlayfs entry.
+        sudo tee -a /etc/containerd/config.toml > /dev/null <<EOT
+        [[plugins.'io.containerd.transfer.v1.local'.unpack_config]]
+          platform = "linux/$(dpkg --print-architecture)"
+          snapshotter = "overlayfs"
+        [[plugins.'io.containerd.transfer.v1.local'.unpack_config]]
+          platform = "linux/$(dpkg --print-architecture)"
+          snapshotter = "devmapper"
+        EOT
+        sudo systemctl restart containerd
+
+    - name: Setup block-based mountpoint
+      run: |
+        mkdir /tmp/test_mountpoint
+        dd if=/dev/zero of=/tmp/fake_block bs=1M count=200
+        mkfs.ext2 /tmp/fake_block
+        sudo mount /tmp/fake_block /tmp/test_mountpoint
+
+    - name: Install CNI plugins
+      run: |
+        SAFE_CNI="${CNI_VERSION}"
+        wget -q "https://github.com/containernetworking/plugins/releases/download/v${SAFE_CNI}/cni-plugins-linux-$(dpkg --print-architecture)-v${SAFE_CNI}.tgz"
+        sudo mkdir -p /opt/cni/bin
+        sudo tar Cxzvf /opt/cni/bin "cni-plugins-linux-$(dpkg --print-architecture)-v${SAFE_CNI}.tgz"
+        rm -f "cni-plugins-linux-$(dpkg --print-architecture)-v${SAFE_CNI}.tgz"
+
+    - name: Configure CNI network
+      run: |
+        sudo mkdir -p /etc/cni/net.d
+        sudo tee /etc/cni/net.d/10-containerd-net.conflist > /dev/null <<'EOT'
+        {
+          "cniVersion": "1.0.0",
+          "name": "containerd-net",
+          "plugins": [
+            {
+              "type": "bridge",
+              "bridge": "cni0",
+              "isGateway": true,
+              "ipMasq": true,
+              "hairpinMode": true,
+              "ipam": {
+                "type": "host-local",
+                "ranges": [
+                  [{ "subnet": "10.88.0.0/16" }]
+                ],
+                "routes": [
+                  { "dst": "0.0.0.0/0" }
+                ]
+              }
+            },
+            {
+              "type": "portmap",
+              "capabilities": { "portMappings": true }
+            },
+            {
+              "type": "firewall"
+            }
+          ]
+        }
+        EOT
+        sudo systemctl restart containerd
+
+    - name: Install nerdctl
+      run: |
+        SAFE_NERDCTL="${NERDCTL_VERSION}"
+        wget -q "https://github.com/containerd/nerdctl/releases/download/v${SAFE_NERDCTL}/nerdctl-${SAFE_NERDCTL}-linux-$(dpkg --print-architecture).tar.gz"
+        sudo tar Cxzvf /usr/local/bin "nerdctl-${SAFE_NERDCTL}-linux-$(dpkg --print-architecture).tar.gz"
+        rm -f "nerdctl-${SAFE_NERDCTL}-linux-$(dpkg --print-architecture).tar.gz"
+
+    - name: Install crictl
+      run: |
+        SAFE_CRI="${CRICTL_VERSION}"
+        wget "https://github.com/kubernetes-sigs/cri-tools/releases/download/${SAFE_CRI}/crictl-${SAFE_CRI}-linux-${ARCH}.tar.gz"
+        sudo tar zxvf "crictl-${SAFE_CRI}-linux-${ARCH}.tar.gz" -C /usr/local/bin
+        rm -f "crictl-${SAFE_CRI}-linux-${ARCH}.tar.gz"
+        sudo tee -a /etc/crictl.yaml > /dev/null <<'EOT'
+        runtime-endpoint: unix:///run/containerd/containerd.sock
+        image-endpoint: unix:///run/containerd/containerd.sock
+        timeout: 20
+        EOT
+
+    - name: Find the monitors-build release with these versions
+      id: monitors
+      uses: ./.workflow-actions/.github/actions/find-monitors-release
+      with:
+        firecracker_version: ${{ inputs.firecracker_version }}
+        cloud_hypervisor_version: ${{ inputs.cloud_hypervisor_version }}
+        hluk_version: ${{ inputs.hluk_version }}
+        solo5_version: ${{ inputs.solo5_version }}
+        qemu_version: ${{ inputs.qemu_version }}
+        virtiofsd_version: ${{ inputs.virtiofsd_version }}
+        arch: ${{ env.ARCH }}
+
+    - name: Install monitors
+      env:
+        MONITORS_URL: ${{ steps.monitors.outputs.url }}
+        MONITORS_SHA256: ${{ steps.monitors.outputs.sha256 }}
+      run: |
+        curl -fsSL -o monitors.tar.gz "${MONITORS_URL}"
+        echo "${MONITORS_SHA256}  monitors.tar.gz" | sha256sum -c -
+        # The archive extracts to /opt/urunc, which is where the urunc
+        # configuration below points to. It records the files as owned by
+        # the user that built it, so let root own them instead.
+        sudo tar --no-same-owner --no-overwrite-dir -C /opt -xzf monitors.tar.gz
+        rm -f monitors.tar.gz
+        ls -l /opt/urunc/bin
+
+    - name: Install Firecracker for FreeBSD
+      env:
+        # FreeBSD needs Firecracker >= 1.12 and v1.7 required for Unikraft
+        # cannot boot it Installed under a dedicated name so the stock
+        # Firecracker above stays the default for every other runtime.
+        FC_FREEBSD_VERSION: v1.16.1
+      run: |
+        SAFE_FC="${FC_FREEBSD_VERSION}"
+        ARCH="$(uname -m)"
+        release_url="https://github.com/firecracker-microvm/firecracker/releases"
+        curl -fL "${release_url}/download/${SAFE_FC}/firecracker-${SAFE_FC}-${ARCH}.tgz" | tar -xz
+        sudo mv "release-${SAFE_FC}-${ARCH}/firecracker-${SAFE_FC}-${ARCH}" /usr/local/bin/firecracker-freebsd
+        rm -fr "release-${SAFE_FC}-${ARCH}"
+
+    - name: Download urunc artifact
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: urunc_static_${{ env.ARCH }}-${{ github.run_id }}
+        path: ./
+
+    - name: Download containerd-shim-urunc-v2 artifact
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: containerd-shim-urunc-v2_static_${{ env.ARCH }}-${{ github.run_id }}
+        path: ./
+
+    - name: Install urunc
+      id: install-urunc
+      run: |
+        chmod +x urunc_static_${ARCH}
+        chmod +x containerd-shim-urunc-v2_static_${ARCH}
+        sudo mv urunc_static_${ARCH} /usr/local/bin/urunc
+        sudo mv containerd-shim-urunc-v2_static_${ARCH} /usr/local/bin/containerd-shim-urunc-v2
+        urunc --version
+
+    - name: Configure urunc with debug logging and the monitors' paths
+      run: |
+        sudo mkdir -p /etc/urunc
+        sudo tee /etc/urunc/config.toml > /dev/null <<EOF
+        [log]
+        level = "debug"
+        syslog = true
+
+        [monitors.qemu]
+        path = "/opt/urunc/bin/qemu-system-$(uname -m)"
+        data_files = ["/opt/urunc/share/qemu/qemu"]
+
+        [monitors.firecracker]
+        path = "/opt/urunc/bin/firecracker"
+
+        [monitors.cloud-hypervisor]
+        path = "/opt/urunc/bin/cloud-hypervisor"
+
+        [monitors.hyperlight-unikraft]
+        path = "/opt/urunc/bin/hluk"
+
+        [monitors.hvt]
+        path = "/opt/urunc/bin/solo5-hvt"
+
+        [monitors.spt]
+        path = "/opt/urunc/bin/solo5-spt"
+
+        [extra_binaries.virtiofsd]
+        path = "/opt/urunc/bin/virtiofsd"
+        EOF
+
+    - name: Configure FreeBSD urunc runtime (newer Firecracker)
+      run: |
+        # Dedicated urunc config that points at a different Firecracker binary
+        # for FreeBSD
+        sed 's|^path = "/opt/urunc/bin/firecracker"$|path = "/usr/local/bin/firecracker-freebsd"|' \
+          /etc/urunc/config.toml | sudo tee /etc/urunc/config-freebsd.toml > /dev/null
+        grep -q firecracker-freebsd /etc/urunc/config-freebsd.toml
+
+        sudo tee /usr/local/bin/containerd-shim-urunc-fc-v2 > /dev/null <<'EOF'
+        #!/bin/bash
+        URUNC_CONFIG_FILE=/etc/urunc/config-freebsd.toml exec /usr/local/bin/containerd-shim-urunc-v2 "$@"
+        EOF
+        sudo chmod +x /usr/local/bin/containerd-shim-urunc-fc-v2
+
+    - name: Allow unprivileged ICMP sockets
+      run: |
+        # The ping tests use unprivileged ICMP sockets, which Ubuntu 24.04
+        # does not allow by default (ping_group_range is "1 0").
+        sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+
+    - name: Grant access to /dev/kvm
+      if: ${{ env.ARCH == 'amd64' }}
+      id: kvm-setup
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules
+        sudo udevadm trigger --name-match=kvm
+
+    - name: Prepare urunc folder
+      id: prepare
+      run: |
+        export GOROOT=$(go env GOROOT)
+        export PATH="$GOROOT/bin:$PATH"
+        go version
+        go env GOROOT
+        make prepare
+
+    - name: Wait for CRI network to be ready
+      run: |
+        for _ in $(seq 1 30); do
+          ready=$(sudo crictl info -o json 2>/dev/null | jq -r '.status.conditions[] | select(.type=="NetworkReady") | .status' || true)
+          if [ "$ready" = "true" ]; then
+            echo "CRI network is ready"
+            exit 0
+          fi
+          sleep 2
+        done
+        echo "CRI network did not become ready in time"
+        ls -l /etc/cni/net.d /opt/cni/bin || true
+        sudo crictl info || true
+        exit 1
+
+    - name: Reproduce vhost handling
+      run: |
+        set -x
+        sudo modprobe vhost_net || true
+        ls -l /dev/vhost-net
+        sudo sed -i 's|^\[monitors.qemu\]$|[monitors.qemu]\nvhost = true|' /etc/urunc/config.toml
+        sed -n '/monitors.qemu/,/^$/p' /etc/urunc/config.toml
+        run_one() {
+          name=$1; img=$2
+          sudo nerdctl pull -q "$img" >/dev/null
+          sudo nerdctl run -d --name "$name" --runtime io.containerd.urunc.v2 -m 512M "$img" || true
+          sleep 5
+          echo "== $name: container status"
+          sudo nerdctl ps -a --filter name="$name" --format '{{.Names}} {{.Status}}'
+          echo "== $name: qemu -netdev argument"
+          pgrep -a -f qemu-system | grep -o -- '-netdev [^ ]*' || echo "no qemu process running"
+          echo "== $name: vhost-net fds of qemu"
+          for p in $(pgrep -f qemu-system); do sudo ls -l /proc/$p/fd | grep -c vhost-net || true; done
+          echo "== $name: container logs"
+          sudo nerdctl logs "$name" 2>&1 | tail -5 || true
+          echo "== $name: urunc log lines about qemu"
+          sudo journalctl -t urunc --no-pager 2>/dev/null | grep -i -E "vhost|qemu-system" | tail -5 || true
+          sudo nerdctl rm -f "$name" >/dev/null 2>&1 || true
+        }
+        run_one unikraft-nginx harbor.nbfc.io/nubificus/urunc/nginx-qemu-unikraft-initrd:latest
+        run_one mewz-hello harbor.nbfc.io/nubificus/urunc/hello-server-qemu-mewz:latest
+        run_one freebsd-caddy harbor.nbfc.io/nubificus/urunc/caddy-qemu-freebsd-raw:latest
+        echo "== same Unikraft image without vhost"
+        sudo sed -i '/^vhost = true$/d' /etc/urunc/config.toml
+        run_one unikraft-nginx-novhost harbor.nbfc.io/nubificus/urunc/nginx-qemu-unikraft-initrd:latest
